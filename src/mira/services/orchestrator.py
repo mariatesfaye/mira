@@ -58,7 +58,7 @@ class Orchestrator:
         workspace: Workspace,
         config: MiraConfig,
         llm: SupportsLLM,
-        embedder: SupportsEmbed,
+        embedder: SupportsEmbed | None,
         db: IndexDatabase,
         *,
         approval: ApprovalGate | None = None,

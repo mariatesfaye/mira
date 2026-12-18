@@ -19,7 +19,7 @@ class Retriever:
         self,
         workspace: Workspace,
         db: IndexDatabase,
-        embedder: SupportsEmbed,
+        embedder: SupportsEmbed | None = None,
         *,
         max_chunks: int = 12,
     ) -> None:
@@ -32,9 +32,14 @@ class Retriever:
     async def retrieve(self, query: str) -> list[RetrievedChunk]:
         semantic = await self._semantic(query, k=self.max_chunks)
         keyword = self._keyword(query, k=self.max_chunks)
+        if not semantic and not keyword:
+            # Last resort: scan stored chunk text when grep found nothing
+            keyword = self._keyword_from_chunks(query, k=self.max_chunks)
         return self._rrf_fuse(semantic, keyword, k=self.max_chunks)
 
     async def _semantic(self, query: str, k: int) -> list[RetrievedChunk]:
+        if self.embedder is None:
+            return []
         chunks = self.db.chunks_with_embeddings()
         if not chunks:
             return []
@@ -42,7 +47,10 @@ class Retriever:
         valid_chunks = [c for c in chunks if c.embedding]
         if not vectors:
             return []
-        qvec = (await self.embedder.embed([query]))[0]
+        try:
+            qvec = (await self.embedder.embed([query]))[0]
+        except Exception:  # noqa: BLE001 — fall back to keyword-only
+            return []
         scores = cosine_similarity_matrix(qvec, vectors)
         ranked = sorted(
             zip(valid_chunks, scores.tolist(), strict=True),
@@ -59,15 +67,15 @@ class Retriever:
         terms = [t for t in query.replace("?", " ").split() if len(t) > 2][:5]
         if not terms:
             return []
-        # Prefer exact-ish patterns joined with OR via multiple searches
         hits: dict[str, CodeChunk] = {}
-        all_chunks = { (c.path, c.start_line, c.end_line): c for c in self.db.all_chunks() }
+        all_chunks = {(c.path, c.start_line, c.end_line): c for c in self.db.all_chunks()}
+        if not all_chunks:
+            return []
         for term in terms:
             result = self._grep.run(pattern=term, max_results=40)
             if not result.ok or not result.output or result.output == "(no matches)":
                 continue
             for line in result.output.splitlines():
-                # path:line:content
                 parts = line.split(":", 2)
                 if len(parts) < 2:
                     continue
@@ -89,6 +97,23 @@ class Retriever:
             for i, c in enumerate(hits.values())
         ]
 
+    def _keyword_from_chunks(self, query: str, k: int) -> list[RetrievedChunk]:
+        """Match query terms against stored chunk text (no embeddings required)."""
+        terms = [t.lower() for t in query.replace("?", " ").split() if len(t) > 2][:5]
+        if not terms:
+            return []
+        scored: list[tuple[float, CodeChunk]] = []
+        for chunk in self.db.all_chunks():
+            text = chunk.text.lower()
+            hits = sum(1 for t in terms if t in text or t in chunk.symbol.lower())
+            if hits:
+                scored.append((float(hits), chunk))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [
+            RetrievedChunk(chunk=c, score=score, source="keyword")
+            for score, c in scored[:k]
+        ]
+
     def _rrf_fuse(
         self,
         semantic: list[RetrievedChunk],
@@ -99,10 +124,14 @@ class Retriever:
         scores: dict[str, float] = {}
         chunks: dict[str, CodeChunk] = {}
         for rank, item in enumerate(semantic):
-            scores[item.chunk.id] = scores.get(item.chunk.id, 0.0) + 1.0 / (rrf_k + rank + 1)
+            scores[item.chunk.id] = scores.get(item.chunk.id, 0.0) + 1.0 / (
+                rrf_k + rank + 1
+            )
             chunks[item.chunk.id] = item.chunk
         for rank, item in enumerate(keyword):
-            scores[item.chunk.id] = scores.get(item.chunk.id, 0.0) + 1.0 / (rrf_k + rank + 1)
+            scores[item.chunk.id] = scores.get(item.chunk.id, 0.0) + 1.0 / (
+                rrf_k + rank + 1
+            )
             chunks[item.chunk.id] = item.chunk
         ordered = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:k]
         return [

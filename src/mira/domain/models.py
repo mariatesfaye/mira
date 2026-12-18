@@ -130,6 +130,8 @@ class IndexStats:
     files_skipped: int = 0
     chunks_upserted: int = 0
     duration_seconds: float = 0.0
+    embeddings_written: int = 0
+    embeddings_skipped: bool = False
 
 
 @dataclass(frozen=True)

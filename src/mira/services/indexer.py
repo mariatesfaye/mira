@@ -63,7 +63,7 @@ class Indexer:
         self,
         workspace: Workspace,
         db: IndexDatabase,
-        embedder: SupportsEmbed,
+        embedder: SupportsEmbed | None = None,
         *,
         max_file_bytes: int = 512_000,
     ) -> None:
@@ -80,7 +80,8 @@ class Indexer:
         files_indexed = 0
         files_skipped = 0
         chunks_upserted = 0
-        pending_chunks: list[CodeChunk] = []
+        embeddings_written = 0
+        embeddings_skipped = False
         pending_meta: list[tuple[str, str, str, float, list[CodeChunk]]] = []
 
         for rel in files:
@@ -121,42 +122,30 @@ class Indexer:
             keep.add(rel)
             existing = self.db.get_file_hash(rel)
             if existing == digest:
+                # Unchanged: keep existing rows (and any valid embeddings).
                 continue
 
             language = detect_language(path)
             chunks = chunk_source(rel, text, language)
             pending_meta.append((rel, digest, language, path.stat().st_mtime, chunks))
-            pending_chunks.extend(chunks)
             files_indexed += 1
             if progress:
                 progress(f"queued {rel} ({len(chunks)} chunks)")
 
-        if pending_chunks:
-            texts = [c.text[:6000] for c in pending_chunks]
-            if progress:
-                progress(f"embedding {len(texts)} chunks…")
-            vectors = await self.embedder.embed(texts)
-            embedded: list[CodeChunk] = []
-            for chunk, vec in zip(pending_chunks, vectors, strict=True):
-                embedded.append(
-                    CodeChunk(
-                        id=chunk.id,
-                        path=chunk.path,
-                        symbol=chunk.symbol,
-                        start_line=chunk.start_line,
-                        end_line=chunk.end_line,
-                        language=chunk.language,
-                        text=chunk.text,
-                        content_hash=chunk.content_hash,
-                        embedding=vec,
-                    )
-                )
-            by_path: dict[str, list[CodeChunk]] = {}
-            for chunk in embedded:
-                by_path.setdefault(chunk.path, []).append(chunk)
-            for rel, digest, language, mtime, _old in pending_meta:
-                self.db.upsert_file(rel, digest, language, mtime, by_path.get(rel, []))
-                chunks_upserted += len(by_path.get(rel, []))
+        # Persist changed files first (chunks may lack embeddings).
+        for rel, digest, language, mtime, chunks in pending_meta:
+            self.db.upsert_file(rel, digest, language, mtime, chunks)
+            chunks_upserted += len(chunks)
+
+        # Optional embeddings for newly upserted chunks + any prior NULL vectors.
+        if self.embedder is not None:
+            written, skipped = await self._embed_missing(progress=progress)
+            embeddings_written = written
+            embeddings_skipped = skipped
+        else:
+            embeddings_skipped = True
+            if progress and chunks_upserted:
+                progress("stored chunks without embeddings (no embedder configured)")
 
         removed = self.db.prune_missing(keep)
         self.db.set_meta("workspace_root", str(self.workspace.root))
@@ -170,7 +159,38 @@ class Indexer:
             files_skipped=files_skipped,
             chunks_upserted=chunks_upserted,
             duration_seconds=duration,
+            embeddings_written=embeddings_written,
+            embeddings_skipped=embeddings_skipped,
         )
+
+    async def _embed_missing(
+        self,
+        *,
+        progress: ProgressCallback | None,
+    ) -> tuple[int, bool]:
+        """Embed chunks that lack vectors. Returns (written, skipped_due_to_error)."""
+        assert self.embedder is not None
+        missing = self.db.chunks_without_embeddings()
+        if not missing:
+            return 0, False
+        if progress:
+            progress(f"embedding {len(missing)} chunks…")
+        texts = [c.text[:6000] for c in missing]
+        try:
+            vectors = await self.embedder.embed(texts)
+        except Exception as exc:  # noqa: BLE001 — degrade to keyword-only index
+            if progress:
+                progress(f"embedding unavailable ({exc}); chunks kept without vectors")
+            return 0, True
+        if len(vectors) != len(missing):
+            if progress:
+                progress("embedding response size mismatch; chunks kept without vectors")
+            return 0, True
+        written = 0
+        for chunk, vec in zip(missing, vectors, strict=True):
+            self.db.update_chunk_embedding(chunk.id, vec)
+            written += 1
+        return written, False
 
 
 def open_index_db(workspace: Workspace) -> IndexDatabase:

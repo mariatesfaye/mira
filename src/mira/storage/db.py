@@ -176,6 +176,19 @@ class IndexDatabase:
         ).fetchall()
         return [self._row_to_chunk(row) for row in rows]
 
+    def chunks_without_embeddings(self) -> list[CodeChunk]:
+        rows = self._conn.execute(
+            "SELECT * FROM chunks WHERE embedding IS NULL"
+        ).fetchall()
+        return [self._row_to_chunk(row) for row in rows]
+
+    def update_chunk_embedding(self, chunk_id: str, embedding: list[float]) -> None:
+        self._conn.execute(
+            "UPDATE chunks SET embedding = ? WHERE id = ?",
+            (pack_embedding(embedding), chunk_id),
+        )
+        self._conn.commit()
+
     def repo_map_entries(self, limit: int = 200) -> list[tuple[str, str, int, int]]:
         rows = self._conn.execute(
             """

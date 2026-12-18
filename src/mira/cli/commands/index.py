@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import typer
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from mira.config import load_config
-from mira.providers.registry import create_providers
 from mira.services.indexer import Indexer, open_index_db
 from mira.workspace import Workspace, WorkspaceError
 
@@ -35,13 +35,25 @@ def index_cmd(
     config = load_config()
 
     async def _run() -> None:
-        providers = create_providers(config)
+        embedder: Any | None = None
+        providers: Any | None = None
+        try:
+            from mira.providers.registry import create_providers
+
+            providers = create_providers(config)
+            embedder = providers.embedder
+        except Exception as exc:  # noqa: BLE001
+            console.print(
+                f"[yellow]Embeddings unavailable ({exc}); "
+                "indexing chunks only (keyword retrieval).[/yellow]"
+            )
+
         try:
             db = open_index_db(workspace)
             indexer = Indexer(
                 workspace,
                 db,
-                providers.embedder,
+                embedder,
                 max_file_bytes=config.max_file_bytes,
             )
             with Progress(
@@ -61,9 +73,19 @@ def index_cmd(
                 f"({stats.chunks_upserted} chunks) in {stats.duration_seconds:.1f}s "
                 f"— seen {stats.files_seen}, skipped {stats.files_skipped}"
             )
+            if stats.embeddings_written:
+                console.print(
+                    f"Embeddings written: {stats.embeddings_written}"
+                )
+            elif stats.embeddings_skipped:
+                console.print(
+                    "[dim]No embeddings stored "
+                    "(provider missing/unauthorized). Keyword retrieval still works.[/dim]"
+                )
             console.print(f"Workspace: {workspace.root}")
         finally:
-            await providers.aclose()
+            if providers is not None:
+                await providers.aclose()
 
     try:
         asyncio.run(_run())
