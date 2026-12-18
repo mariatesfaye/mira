@@ -1,0 +1,173 @@
+"""Repository indexing service."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from typing import Protocol
+
+from mira.domain.models import CodeChunk, IndexStats
+from mira.services.chunker import chunk_source, content_hash, detect_language
+from mira.storage.db import IndexDatabase
+from mira.tools.git import list_tracked_files
+from mira.workspace import Workspace
+
+ProgressCallback = Callable[[str], None]
+
+
+class SupportsEmbed(Protocol):
+    async def embed(self, texts: list[str]) -> list[list[float]]: ...
+
+SKIP_SUFFIXES = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".pdf",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".bz2",
+    ".xz",
+    ".7z",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
+    ".mp3",
+    ".mp4",
+    ".mov",
+    ".wasm",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".exe",
+    ".bin",
+    ".lock",
+}
+
+SKIP_NAMES = {
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "uv.lock",
+    "Cargo.lock",
+}
+
+
+class Indexer:
+    def __init__(
+        self,
+        workspace: Workspace,
+        db: IndexDatabase,
+        embedder: SupportsEmbed,
+        *,
+        max_file_bytes: int = 512_000,
+    ) -> None:
+        self.workspace = workspace
+        self.db = db
+        self.embedder = embedder
+        self.max_file_bytes = max_file_bytes
+
+    async def index(self, progress: ProgressCallback | None = None) -> IndexStats:
+        started = time.perf_counter()
+        files = list_tracked_files(self.workspace)
+        keep: set[str] = set()
+        files_seen = 0
+        files_indexed = 0
+        files_skipped = 0
+        chunks_upserted = 0
+        pending_chunks: list[CodeChunk] = []
+        pending_meta: list[tuple[str, str, str, float, list[CodeChunk]]] = []
+
+        for rel in files:
+            path = self.workspace.root / rel
+            files_seen += 1
+            if not path.is_file():
+                files_skipped += 1
+                continue
+            if self.workspace.is_denied(path):
+                files_skipped += 1
+                continue
+            if path.name in SKIP_NAMES or path.suffix.lower() in SKIP_SUFFIXES:
+                files_skipped += 1
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                files_skipped += 1
+                continue
+            if size > self.max_file_bytes or size == 0:
+                files_skipped += 1
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="strict")
+            except (OSError, UnicodeDecodeError):
+                files_skipped += 1
+                continue
+
+            digest = content_hash(text)
+            keep.add(rel)
+            existing = self.db.get_file_hash(rel)
+            if existing == digest:
+                continue
+
+            language = detect_language(path)
+            chunks = chunk_source(rel, text, language)
+            pending_meta.append((rel, digest, language, path.stat().st_mtime, chunks))
+            pending_chunks.extend(chunks)
+            files_indexed += 1
+            if progress:
+                progress(f"queued {rel} ({len(chunks)} chunks)")
+
+        # Embed in batches
+        if pending_chunks:
+            texts = [c.text[:6000] for c in pending_chunks]
+            if progress:
+                progress(f"embedding {len(texts)} chunks…")
+            vectors = await self.embedder.embed(texts)
+            embedded: list[CodeChunk] = []
+            for chunk, vec in zip(pending_chunks, vectors, strict=True):
+                embedded.append(
+                    CodeChunk(
+                        id=chunk.id,
+                        path=chunk.path,
+                        symbol=chunk.symbol,
+                        start_line=chunk.start_line,
+                        end_line=chunk.end_line,
+                        language=chunk.language,
+                        text=chunk.text,
+                        content_hash=chunk.content_hash,
+                        embedding=vec,
+                    )
+                )
+            # Re-group by path
+            by_path: dict[str, list[CodeChunk]] = {}
+            for chunk in embedded:
+                by_path.setdefault(chunk.path, []).append(chunk)
+            for rel, digest, language, mtime, _old in pending_meta:
+                self.db.upsert_file(rel, digest, language, mtime, by_path.get(rel, []))
+                chunks_upserted += len(by_path.get(rel, []))
+
+        removed = self.db.prune_missing(keep)
+        self.db.set_meta("workspace_root", str(self.workspace.root))
+        self.db.set_meta("last_indexed_at", str(time.time()))
+        duration = time.perf_counter() - started
+        if progress and removed:
+            progress(f"pruned {removed} deleted files")
+        return IndexStats(
+            files_seen=files_seen,
+            files_indexed=files_indexed,
+            files_skipped=files_skipped,
+            chunks_upserted=chunks_upserted,
+            duration_seconds=duration,
+        )
+
+
+def open_index_db(workspace: Workspace) -> IndexDatabase:
+    from mira.config import cache_dir_for
+
+    cache = cache_dir_for(workspace.root)
+    return IndexDatabase(cache / "index.sqlite3")
