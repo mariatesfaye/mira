@@ -10,13 +10,14 @@ from mira.domain.models import CodeChunk, IndexStats
 from mira.services.chunker import chunk_source, content_hash, detect_language
 from mira.storage.db import IndexDatabase
 from mira.tools.git import list_tracked_files
-from mira.workspace import Workspace
+from mira.workspace import PathEscapeError, Workspace
 
 ProgressCallback = Callable[[str], None]
 
 
 class SupportsEmbed(Protocol):
     async def embed(self, texts: list[str]) -> list[list[float]]: ...
+
 
 SKIP_SUFFIXES = {
     ".png",
@@ -83,15 +84,23 @@ class Indexer:
         pending_meta: list[tuple[str, str, str, float, list[CodeChunk]]] = []
 
         for rel in files:
-            path = self.workspace.root / rel
             files_seen += 1
-            if not path.is_file():
+            # Always resolve through the sandbox — rejects outbound symlinks.
+            try:
+                path = self.workspace.resolve_path(rel)
+            except PathEscapeError:
                 files_skipped += 1
+                if progress:
+                    progress(f"skipped escape/symlink: {rel}")
                 continue
-            if self.workspace.is_denied(path):
+
+            if self.workspace.is_denied(path) or self.workspace.is_denied_repo_path(rel):
                 files_skipped += 1
                 continue
             if path.name in SKIP_NAMES or path.suffix.lower() in SKIP_SUFFIXES:
+                files_skipped += 1
+                continue
+            if not path.is_file():
                 files_skipped += 1
                 continue
             try:
@@ -122,7 +131,6 @@ class Indexer:
             if progress:
                 progress(f"queued {rel} ({len(chunks)} chunks)")
 
-        # Embed in batches
         if pending_chunks:
             texts = [c.text[:6000] for c in pending_chunks]
             if progress:
@@ -143,7 +151,6 @@ class Indexer:
                         embedding=vec,
                     )
                 )
-            # Re-group by path
             by_path: dict[str, list[CodeChunk]] = {}
             for chunk in embedded:
                 by_path.setdefault(chunk.path, []).append(chunk)

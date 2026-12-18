@@ -102,6 +102,7 @@ class Finding:
     start_line: int | None = None
     end_line: int | None = None
     suggestion: str | None = None
+    supported: bool = True  # False = not grounded in diff/context
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,7 @@ class DiffReview:
     findings: list[Finding]
     summary: str
     model: str = ""
+    redacted_paths: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,8 @@ class PatchProposal:
     unified_diff: str
     description: str
     new_content: str = ""
+    valid: bool = True
+    validation_error: str | None = None
 
 
 @dataclass(frozen=True)

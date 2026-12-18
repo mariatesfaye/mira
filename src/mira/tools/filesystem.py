@@ -1,10 +1,10 @@
-"""Read-only filesystem tools with path sandboxing."""
+"""Read-only filesystem tools with path sandboxing; gated writes only."""
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
+from mira.services.approval import ActionRequest, ApprovalGate
 from mira.tools.base import ToolResult, make_spec
 from mira.workspace import PathEscapeError, Workspace
 
@@ -87,26 +87,59 @@ class ListDirTool:
         if not path.is_dir():
             return ToolResult(ok=False, output="", error=f"Not a directory: {path_str}")
         entries: list[str] = []
+        skipped_outside = 0
         try:
             for child in sorted(path.iterdir(), key=lambda p: p.name):
                 if self._workspace.is_denied(child):
                     continue
-                suffix = "/" if child.is_dir() else ""
-                rel = self._workspace.relative_to_root(child)
+                rel = self._workspace.safe_relative(child)
+                if rel is None:
+                    # Outbound symlink or otherwise escapes workspace
+                    skipped_outside += 1
+                    continue
+                # Prefer directory marker based on the link/entry itself when it's a dir
+                # inside the workspace after resolve.
+                try:
+                    resolved = child.resolve()
+                    is_dir = resolved.is_dir()
+                except OSError:
+                    skipped_outside += 1
+                    continue
+                suffix = "/" if is_dir else ""
                 entries.append(f"{rel}{suffix}")
         except OSError as exc:
             return ToolResult(ok=False, output="", error=str(exc))
-        return ToolResult(ok=True, output="\n".join(entries))
+
+        output = "\n".join(entries)
+        if skipped_outside:
+            note = f"[mira: skipped {skipped_outside} entr(y/ies) outside workspace]"
+            output = f"{output}\n{note}" if output else note
+        return ToolResult(ok=True, output=output)
 
 
-def write_file_safely(
+def write_file(
     workspace: Workspace,
     relative_path: str,
     content: str,
+    approval: ApprovalGate,
     *,
+    summary: str | None = None,
+    details: str = "",
     max_bytes: int = 512_000,
 ) -> ToolResult:
-    """Write a file after path checks. Caller must have approval."""
+    """
+    Write a file only after ApprovalGate confirms.
+
+    This is the sole public write API; there is no ungated write helper.
+    """
+    action = ActionRequest(
+        kind="write",
+        summary=summary or f"Write {relative_path}",
+        details=details,
+    )
+    if not approval.confirm(action):
+        return ToolResult(ok=False, output="", error="Approval denied")
+
     try:
         path = workspace.resolve_path(relative_path)
     except PathEscapeError as exc:
@@ -124,5 +157,23 @@ def write_file_safely(
     return ToolResult(ok=True, output=f"Wrote {relative_path} ({len(data)} bytes)")
 
 
-def ensure_parent(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+# Back-compat alias name used in older call sites — still requires approval.
+def write_file_safely(
+    workspace: Workspace,
+    relative_path: str,
+    content: str,
+    *,
+    approval: ApprovalGate,
+    max_bytes: int = 512_000,
+    summary: str | None = None,
+    details: str = "",
+) -> ToolResult:
+    return write_file(
+        workspace,
+        relative_path,
+        content,
+        approval,
+        summary=summary,
+        details=details,
+        max_bytes=max_bytes,
+    )

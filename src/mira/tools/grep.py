@@ -1,13 +1,14 @@
-"""Ripgrep-backed search tool."""
+"""Ripgrep-backed search tool with secret deny-list enforcement."""
 
 from __future__ import annotations
 
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from mira.tools.base import ToolResult, make_spec
-from mira.workspace import Workspace
+from mira.workspace import SECRET_RG_GLOBS, PathEscapeError, Workspace
 
 
 class GrepTool:
@@ -39,28 +40,42 @@ class GrepTool:
         pattern = str(kwargs.get("pattern", ""))
         if not pattern:
             return ToolResult(ok=False, output="", error="pattern is required")
-        rg = shutil.which("rg")
-        if rg is None:
-            return self._fallback_grep(pattern, kwargs)
 
         path_arg = str(kwargs.get("path") or ".")
         try:
             search_root = self._workspace.resolve_path(path_arg)
-        except Exception as exc:  # noqa: BLE001
+        except PathEscapeError as exc:
             return ToolResult(ok=False, output="", error=str(exc))
 
+        # Searching a single denied file must fail closed.
+        if search_root.is_file() and self._workspace.is_denied(search_root):
+            return ToolResult(
+                ok=False,
+                output="",
+                error=f"Access denied: {path_arg}",
+            )
+
+        rg = shutil.which("rg")
+        if rg is None:
+            return self._fallback_grep(pattern, search_root, kwargs)
+
         max_results = int(kwargs.get("max_results") or 50)
+        # Over-fetch then filter, in case secret files still match.
+        fetch = max(max_results * 5, 50)
         cmd = [
             rg,
             "--line-number",
             "--no-heading",
             "--color",
             "never",
+            "--hidden",
             "--max-count",
-            str(max_results),
+            str(fetch),
             "-e",
             pattern,
         ]
+        for g in SECRET_RG_GLOBS:
+            cmd.extend(["--glob", g])
         glob = kwargs.get("glob")
         if glob:
             cmd.extend(["--glob", str(glob)])
@@ -80,25 +95,46 @@ class GrepTool:
         except OSError as exc:
             return ToolResult(ok=False, output="", error=str(exc))
 
-        # rg exit 1 = no matches
         if result.returncode not in (0, 1):
             return ToolResult(
                 ok=False,
                 output=result.stdout,
                 error=result.stderr.strip() or f"rg exited {result.returncode}",
             )
-        lines = result.stdout.splitlines()[:max_results]
-        # Make paths relative
+
+        filtered = self._filter_hit_lines(result.stdout.splitlines(), max_results)
+        return ToolResult(ok=True, output="\n".join(filtered) or "(no matches)")
+
+    def _filter_hit_lines(self, lines: list[str], max_results: int) -> list[str]:
         rel_lines: list[str] = []
         root = str(self._workspace.root) + "/"
         for line in lines:
             if line.startswith(root):
                 line = line[len(root) :]
+            # path:line:content — path may contain colons on Windows; use first two splits
+            parts = line.split(":", 2)
+            if len(parts) < 2:
+                continue
+            rel_path = parts[0]
+            if self._workspace.is_denied_repo_path(rel_path):
+                continue
+            # Also reject hits whose resolved path escapes (symlink)
+            resolved = self._workspace.try_resolve(rel_path)
+            if resolved is None:
+                continue
+            if self._workspace.is_denied(resolved):
+                continue
             rel_lines.append(line)
-        return ToolResult(ok=True, output="\n".join(rel_lines) or "(no matches)")
+            if len(rel_lines) >= max_results:
+                break
+        return rel_lines
 
-    def _fallback_grep(self, pattern: str, kwargs: dict[str, Any]) -> ToolResult:
-        """Simple Python fallback when rg is unavailable."""
+    def _fallback_grep(
+        self,
+        pattern: str,
+        search_root: Path,
+        kwargs: dict[str, Any],
+    ) -> ToolResult:
         import re
 
         try:
@@ -106,25 +142,25 @@ class GrepTool:
         except re.error as exc:
             return ToolResult(ok=False, output="", error=f"Invalid pattern: {exc}")
 
-        path_arg = str(kwargs.get("path") or ".")
-        try:
-            search_root = self._workspace.resolve_path(path_arg)
-        except Exception as exc:  # noqa: BLE001
-            return ToolResult(ok=False, output="", error=str(exc))
-
         max_results = int(kwargs.get("max_results") or 50)
         hits: list[str] = []
         paths = [search_root] if search_root.is_file() else list(search_root.rglob("*"))
         for path in paths:
-            if not path.is_file() or self._workspace.is_denied(path):
+            if not path.is_file():
+                continue
+            # Resolve + deny before reading
+            resolved = self._workspace.try_resolve(path)
+            if resolved is None:
+                continue
+            if self._workspace.is_denied(resolved):
                 continue
             try:
-                if path.stat().st_size > 512_000:
+                if resolved.stat().st_size > 512_000:
                     continue
-                text = path.read_text(encoding="utf-8", errors="replace")
+                text = resolved.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            rel = self._workspace.relative_to_root(path)
+            rel = self._workspace.relative_to_root(resolved)
             for i, line in enumerate(text.splitlines(), start=1):
                 if regex.search(line):
                     hits.append(f"{rel}:{i}:{line}")

@@ -14,6 +14,7 @@ from mira.providers.registry import create_providers
 from mira.services.approval import AlwaysAllowGate, InteractiveApprovalGate
 from mira.services.indexer import open_index_db
 from mira.services.orchestrator import Orchestrator
+from mira.services.patch_validate import PatchValidationError
 from mira.workspace import Workspace, WorkspaceError
 
 console = Console()
@@ -56,18 +57,26 @@ def testgen_cmd(
                 db,
                 approval=gate,
             )
-            test_path, code = await orch.generate_tests(target)
+            try:
+                test_path, code = await orch.generate_tests(target)
+            except PatchValidationError as exc:
+                console.print(f"[red]Refusing to write tests:[/red] {exc}")
+                raise typer.Exit(2) from exc
             console.print(f"[bold]Suggested path:[/bold] {test_path}")
             console.print(Syntax(code, "python", line_numbers=True, word_wrap=True))
             if dry_run:
                 console.print("[dim]Dry run — not written.[/dim]")
                 db.close()
                 return
-            wrote = orch.apply_text_file(
-                test_path,
-                code,
-                summary=f"Write generated tests to {test_path}",
-            )
+            try:
+                wrote = orch.apply_text_file(
+                    test_path,
+                    code,
+                    summary=f"Write generated tests to {test_path}",
+                )
+            except PatchValidationError as exc:
+                console.print(f"[red]Refusing to write:[/red] {exc}")
+                raise typer.Exit(2) from exc
             if wrote:
                 console.print(f"[green]Wrote[/green] {test_path}")
             else:
@@ -78,6 +87,8 @@ def testgen_cmd(
 
     try:
         asyncio.run(_run())
+    except typer.Exit:
+        raise
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]testgen failed:[/red] {exc}")
         raise typer.Exit(1) from exc

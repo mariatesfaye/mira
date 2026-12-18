@@ -1,12 +1,23 @@
-"""Git read-only helpers via subprocess."""
+"""Git read-only helpers via subprocess (no shell)."""
 
 from __future__ import annotations
 
+import re
 import subprocess
 from typing import Any
 
 from mira.tools.base import ToolResult, make_spec
 from mira.workspace import Workspace
+
+# Safe revision / range tokens for `git diff <base>`
+_SAFE_REV_RE = re.compile(
+    r"^(?:"
+    r"[A-Za-z0-9._/-]+"  # branch, tag, path-ish ref
+    r"(?:\.\.\.?[A-Za-z0-9._/-]+)?"  # A...B or A..B
+    r"|HEAD(?:~\d+|_\w+)?"
+    r"|[0-9a-fA-F]{7,40}"  # short/full sha
+    r")$"
+)
 
 
 def run_git(workspace: Workspace, args: list[str], timeout: float = 30.0) -> ToolResult:
@@ -39,6 +50,20 @@ def list_tracked_files(workspace: Workspace) -> list[str]:
     return [p for p in result.output.split("\0") if p]
 
 
+def validate_git_revision(base: str) -> str:
+    """Reject option-like or otherwise unsafe git revision arguments."""
+    value = base.strip()
+    if not value:
+        raise ValueError("git revision must not be empty")
+    if value.startswith("-"):
+        raise ValueError(f"git revision must not look like an option: {base!r}")
+    if any(ch.isspace() for ch in value):
+        raise ValueError(f"git revision must not contain whitespace: {base!r}")
+    if not _SAFE_REV_RE.match(value):
+        raise ValueError(f"unsupported git revision/range: {base!r}")
+    return value
+
+
 def git_diff(
     workspace: Workspace,
     *,
@@ -49,7 +74,12 @@ def git_diff(
     if staged:
         args.append("--cached")
     elif base:
-        args.append(base)
+        try:
+            safe = validate_git_revision(base)
+        except ValueError as exc:
+            return ToolResult(ok=False, output="", error=str(exc))
+        # Revision first, then `--` so nothing after can be treated as a path/flag.
+        args.extend([safe, "--"])
     return run_git(workspace, args)
 
 
@@ -107,6 +137,8 @@ class GitLogTool:
 
     def run(self, **kwargs: Any) -> ToolResult:
         n = int(kwargs.get("n") or 10)
+        if n < 1 or n > 100:
+            return ToolResult(ok=False, output="", error="n must be between 1 and 100")
         return run_git(
             self._workspace,
             ["log", f"-n{n}", "--oneline", "--no-color"],

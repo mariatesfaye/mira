@@ -30,3 +30,9 @@ def test_denied_secrets(sample_repo: Path) -> None:
     assert ws.is_denied(sample_repo / ".env")
     assert ws.is_denied(sample_repo / "id_rsa")
     assert not ws.is_denied(sample_repo / "src" / "auth.py")
+    # Regression: must not strip leading dots from ".env" via lstrip
+    assert ws.is_denied_repo_path(".env")
+    assert ws.is_denied_repo_path("./.env")
+    assert ws.is_denied_repo_path("config/.env.local")
+    assert ws.is_denied_repo_path("secret.pem")
+    assert not ws.is_denied_repo_path("src/app.py")

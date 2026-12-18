@@ -59,6 +59,11 @@ def review_cmd(
             )
             result = await orch.review(staged=staged, base=base)
             console.print(Panel(result.summary, title="Summary", border_style="blue"))
+            if result.redacted_paths:
+                console.print(
+                    "[yellow]Redacted secret paths:[/yellow] "
+                    + ", ".join(result.redacted_paths)
+                )
             if not result.findings:
                 console.print("[green]No findings.[/green]")
             else:
@@ -66,6 +71,7 @@ def review_cmd(
                 table.add_column("Severity")
                 table.add_column("Title")
                 table.add_column("Location")
+                table.add_column("Grounded")
                 table.add_column("Description")
                 for finding in result.findings:
                     loc = ""
@@ -80,6 +86,7 @@ def review_cmd(
                         f"{finding.severity.value}[/]",
                         finding.title,
                         loc or "—",
+                        "yes" if finding.supported else "NO",
                         finding.description[:200],
                     )
                 console.print(table)

@@ -12,6 +12,7 @@ from mira.domain.models import Completion, CompletionUsage, Message, StreamEvent
 from mira.services.approval import AlwaysAllowGate, AlwaysDenyGate
 from mira.services.indexer import Indexer, open_index_db
 from mira.services.orchestrator import Orchestrator, _parse_findings
+from mira.services.patch_validate import PatchValidationError
 from mira.workspace import Workspace
 
 
@@ -104,17 +105,38 @@ async def test_review_empty_diff(sample_repo: Path, mira_home: Path) -> None:
 async def test_apply_requires_approval(sample_repo: Path, mira_home: Path) -> None:
     ws = Workspace.discover(sample_repo)
     db = open_index_db(ws)
+    good = "```python\ndef add(a, b):\n    return a + b\n```"
     orch = Orchestrator(
         ws,
         MiraConfig(),
-        FakeLLM("```\ndef add(a, b):\n    return a + b\n```"),
+        FakeLLM(good),
         FakeEmbedder(),
         db,
         approval=AlwaysDenyGate(),
     )
     proposal = await orch.propose_patch("noop", "src/util.py")
-    assert not orch.apply_patch(proposal, proposal.new_content)
+    assert proposal.valid
+    assert not orch.apply_patch(proposal)
 
     orch.approval = AlwaysAllowGate()
-    assert orch.apply_patch(proposal, proposal.new_content)
+    assert orch.apply_patch(proposal)
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_apply_rejects_invalid_proposal(sample_repo: Path, mira_home: Path) -> None:
+    ws = Workspace.discover(sample_repo)
+    db = open_index_db(ws)
+    orch = Orchestrator(
+        ws,
+        MiraConfig(),
+        FakeLLM("Sure, done."),
+        FakeEmbedder(),
+        db,
+        approval=AlwaysAllowGate(),
+    )
+    proposal = await orch.propose_patch("noop", "src/util.py")
+    assert not proposal.valid
+    with pytest.raises(PatchValidationError):
+        orch.apply_patch(proposal)
     db.close()

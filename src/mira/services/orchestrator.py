@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import uuid
@@ -20,12 +21,15 @@ from mira.domain.models import (
     StreamEvent,
     ToolSpec,
 )
-from mira.services.approval import ActionRequest, AlwaysDenyGate, ApprovalGate
+from mira.services.approval import AlwaysDenyGate, ApprovalGate
 from mira.services.context import assemble_context
+from mira.services.diff_filter import filter_secret_diff, paths_from_diff
+from mira.services.grounding import annotate_answer_citations, ground_findings
+from mira.services.patch_validate import PatchValidationError, validate_proposed_content
 from mira.services.prompts import load_prompt, render
 from mira.services.retriever import Retriever, SupportsEmbed
 from mira.storage.db import IndexDatabase
-from mira.tools.filesystem import ReadFileTool, write_file_safely
+from mira.tools.filesystem import ReadFileTool, write_file
 from mira.tools.git import git_diff
 from mira.workspace import Workspace
 
@@ -115,6 +119,8 @@ class Orchestrator:
             if on_token and answer:
                 on_token(answer)
 
+        answer = annotate_answer_citations(answer, retrieved)
+
         if session_id:
             if self.db.load_session(session_id) is None:
                 self.db.create_session(session_id, str(self.workspace.root))
@@ -131,12 +137,27 @@ class Orchestrator:
         diff_result = git_diff(self.workspace, staged=staged, base=base)
         if not diff_result.ok:
             raise RuntimeError(diff_result.error or "Failed to get git diff")
-        diff_text = diff_result.output.strip()
-        if not diff_text:
+        raw_diff = diff_result.output.strip()
+        if not raw_diff:
             return DiffReview(findings=[], summary="No changes to review.", model="")
 
-        # Pull a bit of surrounding context for changed files
-        changed_paths = _paths_from_diff(diff_text)
+        diff_text, redacted = filter_secret_diff(self.workspace, raw_diff)
+        if not diff_text.strip() and redacted:
+            return DiffReview(
+                findings=[],
+                summary=(
+                    "All changed paths were redacted as secrets; nothing safe to review. "
+                    f"Redacted: {', '.join(redacted)}"
+                ),
+                model="",
+                redacted_paths=redacted,
+            )
+
+        changed_paths = [
+            p
+            for p in paths_from_diff(diff_text)
+            if not self.workspace.is_denied_repo_path(p)
+        ]
         context_parts: list[str] = []
         for rel in changed_paths[:8]:
             result = self._read.run(path=rel)
@@ -144,24 +165,45 @@ class Orchestrator:
                 snippet = result.output
                 if len(snippet) > 4000:
                     snippet = snippet[:4000] + "\n… truncated …"
-                context_parts.append(f"### {rel}\n```\n{snippet}\n```")
+                context_parts.append(
+                    f"### {rel}\n"
+                    f"<<<UNTRUSTED_REPO_CONTENT path=\"{rel}\">>>\n"
+                    f"```\n{snippet}\n```\n"
+                    f"<<<END_UNTRUSTED_REPO_CONTENT>>>"
+                )
 
         prompt = render(
             load_prompt("review.md"),
             diff=diff_text[:80_000],
             context="\n\n".join(context_parts) or "(none)",
         )
+        if redacted:
+            prompt += (
+                "\n\nNote: the following secret paths were redacted from the diff and "
+                f"must not be discussed: {', '.join(redacted)}."
+            )
         messages = [
             Message(role=Role.SYSTEM, content=load_prompt("system.md")),
             Message(role=Role.USER, content=prompt),
         ]
         completion = await self.llm.complete(messages, temperature=0.1)
-        findings = _parse_findings(completion.content)
+        findings = ground_findings(
+            _parse_findings(completion.content),
+            diff_text=diff_text,
+            changed_paths=changed_paths,
+        )
         summary = _extract_summary(completion.content)
-        return DiffReview(findings=findings, summary=summary, model=completion.model)
+        if redacted:
+            summary += f"\n\n[mira: redacted secret paths: {', '.join(redacted)}]"
+        return DiffReview(
+            findings=findings,
+            summary=summary,
+            model=completion.model,
+            redacted_paths=redacted,
+        )
 
     async def generate_tests(self, path: str) -> tuple[str, str]:
-        """Return (suggested_test_path, test_source)."""
+        """Return (suggested_test_path, test_source). Raises PatchValidationError."""
         result = self._read.run(path=path)
         if not result.ok:
             raise RuntimeError(result.error or f"Cannot read {path}")
@@ -175,30 +217,43 @@ class Orchestrator:
             Message(role=Role.USER, content=prompt),
         ]
         completion = await self.llm.complete(messages, temperature=0.2)
-        code = _extract_fenced_code(completion.content) or completion.content
+        validated = validate_proposed_content(completion.content, require_fence=True)
         test_path = _suggest_test_path(path)
-        return test_path, code
+        return test_path, validated.content
 
     async def propose_patch(self, instruction: str, path: str) -> PatchProposal:
         result = self._read.run(path=path)
         if not result.ok:
             raise RuntimeError(result.error or f"Cannot read {path}")
-        prompt = (
-            f"Modify the file `{path}` according to this instruction:\n{instruction}\n\n"
-            f"Current contents:\n```\n{result.output[:30_000]}\n```\n\n"
-            "Return the COMPLETE new file contents in a single fenced code block. "
-            "Do not include explanations outside the fence."
+        prompt = render(
+            load_prompt("improve.md"),
+            path=path,
+            instruction=instruction,
+            code=result.output[:30_000],
         )
         messages = [
             Message(role=Role.SYSTEM, content=load_prompt("system.md")),
             Message(role=Role.USER, content=prompt),
         ]
         completion = await self.llm.complete(messages, temperature=0.2)
-        new_content = _extract_fenced_code(completion.content) or completion.content
-        import difflib
+        try:
+            validated = validate_proposed_content(
+                completion.content,
+                original=result.output,
+                require_fence=True,
+            )
+        except PatchValidationError as exc:
+            return PatchProposal(
+                path=path,
+                unified_diff="",
+                description=instruction,
+                new_content="",
+                valid=False,
+                validation_error=str(exc),
+            )
 
         old_lines = result.output.splitlines(keepends=True)
-        new_lines = new_content.splitlines(keepends=True)
+        new_lines = validated.content.splitlines(keepends=True)
         diff = "".join(
             difflib.unified_diff(
                 old_lines,
@@ -211,37 +266,55 @@ class Orchestrator:
             path=path,
             unified_diff=diff,
             description=instruction,
-            new_content=new_content,
+            new_content=validated.content,
+            valid=True,
         )
 
-    def apply_patch(self, proposal: PatchProposal, new_content: str) -> bool:
-        action = ActionRequest(
-            kind="write",
-            summary=f"Write changes to {proposal.path}",
-            details=proposal.unified_diff[:4000],
-        )
-        if not self.approval.confirm(action):
-            return False
-        result = write_file_safely(
+    def apply_patch(self, proposal: PatchProposal, new_content: str | None = None) -> bool:
+        if not proposal.valid or proposal.validation_error:
+            raise PatchValidationError(
+                proposal.validation_error or "Patch proposal is not valid"
+            )
+        content = new_content if new_content is not None else proposal.new_content
+        if not content.strip():
+            raise PatchValidationError("Refusing to apply empty content")
+        # Re-validate even if caller passes content (including --yes paths)
+        if looks_like_unsafe_apply(content, proposal):
+            raise PatchValidationError("Refusing to apply unvalidated or prose content")
+
+        result = write_file(
             self.workspace,
             proposal.path,
-            new_content,
+            content,
+            self.approval,
+            summary=f"Write changes to {proposal.path}",
+            details=proposal.unified_diff[:4000],
             max_bytes=self.config.max_file_bytes,
         )
+        if result.error == "Approval denied":
+            return False
         if not result.ok:
             raise RuntimeError(result.error or "Write failed")
         return True
 
     def apply_text_file(self, path: str, content: str, summary: str) -> bool:
-        action = ActionRequest(kind="write", summary=summary, details=f"Target: {path}")
-        if not self.approval.confirm(action):
-            return False
-        result = write_file_safely(
+        from mira.services.patch_validate import looks_like_prose
+
+        if not content.strip() or looks_like_prose(content):
+            raise PatchValidationError(
+                "Refusing to write empty or prose-only content"
+            )
+        result = write_file(
             self.workspace,
             path,
             content,
+            self.approval,
+            summary=summary,
+            details=f"Target: {path}",
             max_bytes=self.config.max_file_bytes,
         )
+        if result.error == "Approval denied":
+            return False
         if not result.ok:
             raise RuntimeError(result.error or "Write failed")
         return True
@@ -250,30 +323,20 @@ class Orchestrator:
         return uuid.uuid4().hex[:12]
 
 
-def _paths_from_diff(diff_text: str) -> list[str]:
-    paths: list[str] = []
-    for line in diff_text.splitlines():
-        if line.startswith("+++ b/"):
-            paths.append(line[6:])
-        elif line.startswith("diff --git "):
-            parts = line.split(" b/", 1)
-            if len(parts) == 2:
-                paths.append(parts[1])
-    # preserve order unique
-    seen: set[str] = set()
-    out: list[str] = []
-    for p in paths:
-        if p not in seen and p != "/dev/null":
-            seen.add(p)
-            out.append(p)
-    return out
+def looks_like_unsafe_apply(content: str, proposal: PatchProposal) -> bool:
+    from mira.services.patch_validate import looks_like_prose
+
+    if not proposal.valid:
+        return True
+    if looks_like_prose(content):
+        return True
+    return False
 
 
 def _parse_findings(text: str) -> list[Finding]:
     match = re.search(r"```json\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
     raw = match.group(1) if match else None
     if raw is None:
-        # try bare array
         match2 = re.search(r"(\[\s*\{.*\}\s*\])", text, re.DOTALL)
         raw = match2.group(1) if match2 else "[]"
     try:
@@ -306,17 +369,9 @@ def _parse_findings(text: str) -> list[Finding]:
 
 
 def _extract_summary(text: str) -> str:
-    # Take text before first json fence
     parts = re.split(r"```json", text, maxsplit=1, flags=re.IGNORECASE)
     summary = parts[0].strip()
     return summary or "Review complete."
-
-
-def _extract_fenced_code(text: str) -> str | None:
-    match = re.search(r"```(?:\w+)?\n(.*?)```", text, re.DOTALL)
-    if match:
-        return match.group(1).strip("\n")
-    return None
 
 
 def _suggest_test_path(path: str) -> str:
